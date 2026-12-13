@@ -176,6 +176,11 @@ class CMakeBuild(build_ext):
                 extdir = Path(self.get_ext_fullpath(ext.name)).parent.resolve()
                 # Assuming all shared libraries are in the same directory
                 shared_lib_files = [*build_lib.glob('**/*.dylib'), *build_lib.glob('**/*.so*')]
+                # whisper.cpp overrides CMAKE_LIBRARY_OUTPUT_DIRECTORY, so the shared
+                # libraries end up in the CMake binary dir instead of build_lib
+                dll_dir = Path(self.build_temp) / '_pywhispercpp' / 'bin'
+                if dll_dir.exists():
+                    shared_lib_files += [*dll_dir.glob('*.dylib'), *dll_dir.glob('*.so*')]
                 for shared_lib in shared_lib_files:
                     self.copy_file(shared_lib, extdir)
 

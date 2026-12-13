@@ -5,6 +5,8 @@ import _pywhispercpp as pw
 import unittest
 from unittest import TestCase
 
+import numpy as np
+
 
 class TestCAPI(TestCase):
 
@@ -63,6 +65,55 @@ class TestCAPI(TestCase):
     def test_whisper_full_params(self):
         params = pw.whisper_full_params()
         return self.assertIsInstance(params.n_threads, int)
+
+
+class TestParakeetCAPI(TestCase):
+
+    model_file = './whisper.cpp/models/for-tests-ggml-parakeet-tdt.bin'
+
+    def test_parakeet_init_from_file(self):
+        ctx = pw.parakeet_init_from_file(self.model_file, use_gpu=False)
+        self.assertIsInstance(ctx, pw.parakeet_context)
+        pw.parakeet_free(ctx)
+
+    def test_parakeet_init_state(self):
+        ctx = pw.parakeet_init_from_file(self.model_file, use_gpu=False)
+        state = pw.parakeet_init_state(ctx)
+        self.assertIsInstance(state, pw.parakeet_state)
+        pw.parakeet_free_state(state)
+        pw.parakeet_free(ctx)
+
+    def test_parakeet_constants(self):
+        self.assertEqual(pw.PARAKEET_SAMPLE_RATE, 16000)
+        self.assertEqual(pw.PARAKEET_HOP_LENGTH, 160)
+
+    def test_parakeet_full_params_default(self):
+        params = pw.parakeet_full_default_params(pw.parakeet_sampling_strategy.PARAKEET_SAMPLING_GREEDY)
+        self.assertIsInstance(params, pw.parakeet_full_params)
+        self.assertIsInstance(params.n_threads, int)
+        self.assertTrue(params.no_context)
+        self.assertEqual(params.audio_ctx, 0)
+
+    def test_parakeet_full_params_set(self):
+        params = pw.parakeet_full_default_params(pw.parakeet_sampling_strategy.PARAKEET_SAMPLING_GREEDY)
+        params.n_threads = 2
+        params.no_context = False
+        params.audio_ctx = 128
+        self.assertEqual(params.n_threads, 2)
+        self.assertFalse(params.no_context)
+        self.assertEqual(params.audio_ctx, 128)
+
+    def test_parakeet_n_audio_ctx(self):
+        ctx = pw.parakeet_init_from_file(self.model_file, use_gpu=False)
+        self.assertGreater(pw.parakeet_n_audio_ctx(ctx), 0)
+        pw.parakeet_free(ctx)
+
+    def test_parakeet_full_silence(self):
+        ctx = pw.parakeet_init_from_file(self.model_file, use_gpu=False)
+        audio = np.zeros(pw.PARAKEET_SAMPLE_RATE, dtype=np.float32)
+        ret = pw.parakeet_full(ctx, pw.parakeet_full_default_params(pw.parakeet_sampling_strategy.PARAKEET_SAMPLING_GREEDY), audio, audio.size)
+        self.assertEqual(ret, 0)
+        pw.parakeet_free(ctx)
 
 
 if __name__ == '__main__':

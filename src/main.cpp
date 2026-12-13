@@ -16,6 +16,7 @@
 #include <pybind11/numpy.h>
 
 #include "whisper.h"
+#include "parakeet.h"
 
 
 #define STRINGIFY(x) #x
@@ -29,9 +30,13 @@ namespace py = pybind11;
 using namespace pybind11::literals; // to bring in the `_a` literal
 
 
-py::function py_new_segment_callback;
-py::function py_encoder_begin_callback;
-py::function py_logits_filter_callback;
+// the callback holders are deliberately heap-allocated and leaked:
+// their destructors would otherwise run after the Python interpreter
+// has been finalized and crash the process at shutdown
+py::function * py_new_segment_callback = new py::function();
+py::function * py_encoder_begin_callback = new py::function();
+py::function * py_logits_filter_callback = new py::function();
+py::function * py_parakeet_new_segment_callback = new py::function();
 
 
 // whisper context wrapper, to solve the incomplete type issue
@@ -56,6 +61,16 @@ struct beam_search{
 struct whisper_model_loader_wrapper {
     whisper_model_loader* ptr;
 
+};
+
+
+// parakeet context/state wrappers, same incomplete type workaround
+struct parakeet_context_wrapper {
+    parakeet_context* ptr;
+};
+
+struct parakeet_state_wrapper {
+    parakeet_state* ptr;
 };
 
 struct whisper_context_wrapper whisper_init_from_file_wrapper(const char * path_model){
@@ -296,12 +311,12 @@ float whisper_full_get_token_p_wrapper(struct whisper_context_wrapper * ctx, int
 }
 
 class WhisperFullParamsWrapper : public whisper_full_params {
-    std::string initial_prompt_str;   
-    std::string suppress_regex_str;      
+    std::string initial_prompt_str;
+    std::string suppress_regex_str;
 public:
     py::function py_progress_callback;
     WhisperFullParamsWrapper(const whisper_full_params& params = whisper_full_params())
-        : whisper_full_params(params),  
+        : whisper_full_params(params),
         initial_prompt_str(params.initial_prompt ? params.initial_prompt : ""),
         suppress_regex_str(params.suppress_regex ? params.suppress_regex : "") {
         initial_prompt = initial_prompt_str.empty() ? nullptr : initial_prompt_str.c_str();
@@ -348,26 +363,26 @@ void _new_segment_callback(struct whisper_context * ctx, struct whisper_state * 
     ctx_w.ptr = ctx;
     // call the python callback
     py::gil_scoped_acquire gil;  // Acquire the GIL while in this scope.
-    py_new_segment_callback(ctx_w, n_new, user_data);
+    (*py_new_segment_callback)(ctx_w, n_new, user_data);
 };
 
 void assign_new_segment_callback(struct whisper_full_params *params, py::function f){
     params->new_segment_callback = _new_segment_callback;
-    py_new_segment_callback = f;
+    *py_new_segment_callback = f;
 };
 
 bool _encoder_begin_callback(struct whisper_context * ctx, struct whisper_state * state, void * user_data){
     struct whisper_context_wrapper ctx_w;
     ctx_w.ptr = ctx;
     // call the python callback
-    py::object result_py = py_encoder_begin_callback(ctx_w, user_data);
+    py::object result_py = (*py_encoder_begin_callback)(ctx_w, user_data);
     bool res = result_py.cast<bool>();
     return res;
 }
 
 void assign_encoder_begin_callback(struct whisper_full_params *params, py::function f){
     params->encoder_begin_callback = _encoder_begin_callback;
-    py_encoder_begin_callback = f;
+    *py_encoder_begin_callback = f;
 }
 
 void _logits_filter_callback(
@@ -380,13 +395,209 @@ void _logits_filter_callback(
     struct whisper_context_wrapper ctx_w;
     ctx_w.ptr = ctx;
     // call the python callback
-    py_logits_filter_callback(ctx_w, n_tokens, logits, user_data);
+    (*py_logits_filter_callback)(ctx_w, n_tokens, logits, user_data);
 }
 
 void assign_logits_filter_callback(struct whisper_full_params *params, py::function f){
     params->logits_filter_callback = _logits_filter_callback;
-    py_logits_filter_callback = f;
+    *py_logits_filter_callback = f;
 }
+
+//////////////////////////////////////////////////////////////////////////////
+// Parakeet bindings
+
+struct parakeet_context_wrapper parakeet_init_from_file_wrapper(const char * path_model, bool use_gpu, int gpu_device){
+    struct parakeet_context_params params = parakeet_context_default_params();
+    params.use_gpu    = use_gpu;
+    params.gpu_device = gpu_device;
+    struct parakeet_context * ctx = parakeet_init_from_file_with_params(path_model, params);
+    struct parakeet_context_wrapper ctx_w;
+    ctx_w.ptr = ctx;
+    return ctx_w;
+}
+
+void parakeet_free_wrapper(struct parakeet_context_wrapper * ctx_w){
+    parakeet_free(ctx_w->ptr);
+};
+
+struct parakeet_state_wrapper parakeet_init_state_wrapper(struct parakeet_context_wrapper * ctx_w){
+    struct parakeet_state * state = parakeet_init_state(ctx_w->ptr);
+    struct parakeet_state_wrapper state_w;
+    state_w.ptr = state;
+    return state_w;
+}
+
+void parakeet_free_state_wrapper(struct parakeet_state_wrapper * state_w){
+    parakeet_free_state(state_w->ptr);
+};
+
+int parakeet_full_wrapper(
+        struct parakeet_context_wrapper * ctx_w,
+        struct parakeet_full_params   params,
+        py::array_t<float> samples,
+        int   n_samples){
+    py::buffer_info buf = samples.request();
+    float *samples_ptr = static_cast<float *>(buf.ptr);
+
+    py::gil_scoped_release release;
+    return parakeet_full(ctx_w->ptr, params, samples_ptr, n_samples);
+}
+
+int parakeet_full_with_state_wrapper(
+        struct parakeet_context_wrapper * ctx_w,
+        struct parakeet_state_wrapper * state_w,
+        struct parakeet_full_params   params,
+        py::array_t<float> samples,
+        int   n_samples){
+    py::buffer_info buf = samples.request();
+    float *samples_ptr = static_cast<float *>(buf.ptr);
+
+    py::gil_scoped_release release;
+    return parakeet_full_with_state(ctx_w->ptr, state_w->ptr, params, samples_ptr, n_samples);
+}
+
+int parakeet_chunk_wrapper(
+        struct parakeet_context_wrapper * ctx_w,
+        struct parakeet_state_wrapper * state_w,
+        struct parakeet_full_params   params,
+        py::array_t<float> samples,
+        int   n_samples){
+    py::buffer_info buf = samples.request();
+    float *samples_ptr = static_cast<float *>(buf.ptr);
+
+    py::gil_scoped_release release;
+    return parakeet_chunk(ctx_w->ptr, state_w->ptr, params, samples_ptr, n_samples);
+}
+
+struct parakeet_full_params parakeet_full_default_params_wrapper(enum parakeet_sampling_strategy strategy) {
+    return parakeet_full_default_params(strategy);
+}
+
+int parakeet_n_len_wrapper(struct parakeet_context_wrapper * ctx_w){
+    return parakeet_n_len(ctx_w->ptr);
+}
+
+int parakeet_n_vocab_wrapper(struct parakeet_context_wrapper * ctx_w){
+    return parakeet_n_vocab(ctx_w->ptr);
+}
+
+int parakeet_n_audio_ctx_wrapper(struct parakeet_context_wrapper * ctx_w){
+    return parakeet_n_audio_ctx(ctx_w->ptr);
+}
+
+const char * parakeet_token_to_str_wrapper(struct parakeet_context_wrapper * ctx_w, parakeet_token token){
+    return parakeet_token_to_str(ctx_w->ptr, token);
+}
+
+py::bytes parakeet_token_to_bytes_wrapper(struct parakeet_context_wrapper * ctx_w, parakeet_token token){
+    const char* str = parakeet_token_to_str(ctx_w->ptr, token);
+    size_t l = strlen(str);
+    return py::bytes(str, l);
+}
+
+int parakeet_full_n_segments_wrapper(struct parakeet_context_wrapper * ctx){
+    py::gil_scoped_release release;
+    return parakeet_full_n_segments(ctx->ptr);
+}
+
+int parakeet_full_n_segments_from_state_wrapper(struct parakeet_state_wrapper * state){
+    py::gil_scoped_release release;
+    return parakeet_full_n_segments_from_state(state->ptr);
+}
+
+int64_t parakeet_full_get_segment_t0_wrapper(struct parakeet_context_wrapper * ctx, int i_segment){
+    return parakeet_full_get_segment_t0(ctx->ptr, i_segment);
+}
+
+int64_t parakeet_full_get_segment_t1_wrapper(struct parakeet_context_wrapper * ctx, int i_segment){
+    return parakeet_full_get_segment_t1(ctx->ptr, i_segment);
+}
+
+int64_t parakeet_full_get_segment_t0_from_state_wrapper(struct parakeet_state_wrapper * state, int i_segment){
+    return parakeet_full_get_segment_t0_from_state(state->ptr, i_segment);
+}
+
+int64_t parakeet_full_get_segment_t1_from_state_wrapper(struct parakeet_state_wrapper * state, int i_segment){
+    return parakeet_full_get_segment_t1_from_state(state->ptr, i_segment);
+}
+
+const py::bytes parakeet_full_get_segment_text_wrapper(struct parakeet_context_wrapper * ctx, int i_segment){
+    const char * c_array = parakeet_full_get_segment_text(ctx->ptr, i_segment);
+    size_t length = strlen(c_array);
+    return py::bytes(c_array, length);
+}
+
+const py::bytes parakeet_full_get_segment_text_from_state_wrapper(struct parakeet_state_wrapper * state, int i_segment){
+    const char * c_array = parakeet_full_get_segment_text_from_state(state->ptr, i_segment);
+    size_t length = strlen(c_array);
+    return py::bytes(c_array, length);
+}
+
+int parakeet_full_n_tokens_wrapper(struct parakeet_context_wrapper * ctx, int i_segment){
+     return parakeet_full_n_tokens(ctx->ptr, i_segment);
+}
+
+int parakeet_full_n_tokens_from_state_wrapper(struct parakeet_state_wrapper * state, int i_segment){
+     return parakeet_full_n_tokens_from_state(state->ptr, i_segment);
+}
+
+const char * parakeet_full_get_token_text_wrapper(struct parakeet_context_wrapper * ctx, int i_segment, int i_token){
+    return parakeet_full_get_token_text(ctx->ptr, i_segment, i_token);
+}
+
+const char * parakeet_full_get_token_text_from_state_wrapper(struct parakeet_context_wrapper * ctx, struct parakeet_state_wrapper * state, int i_segment, int i_token){
+    return parakeet_full_get_token_text_from_state(ctx->ptr, state->ptr, i_segment, i_token);
+}
+
+parakeet_token parakeet_full_get_token_id_wrapper(struct parakeet_context_wrapper * ctx, int i_segment, int i_token){
+    return parakeet_full_get_token_id(ctx->ptr, i_segment, i_token);
+}
+
+parakeet_token parakeet_full_get_token_id_from_state_wrapper(struct parakeet_state_wrapper * state, int i_segment, int i_token){
+    return parakeet_full_get_token_id_from_state(state->ptr, i_segment, i_token);
+}
+
+parakeet_token_data parakeet_full_get_token_data_wrapper(struct parakeet_context_wrapper * ctx, int i_segment, int i_token){
+    return parakeet_full_get_token_data(ctx->ptr, i_segment, i_token);
+}
+
+parakeet_token_data parakeet_full_get_token_data_from_state_wrapper(struct parakeet_state_wrapper * state, int i_segment, int i_token){
+    return parakeet_full_get_token_data_from_state(state->ptr, i_segment, i_token);
+}
+
+float parakeet_full_get_token_p_wrapper(struct parakeet_context_wrapper * ctx, int i_segment, int i_token){
+    return parakeet_full_get_token_p(ctx->ptr, i_segment, i_token);
+}
+
+float parakeet_full_get_token_p_from_state_wrapper(struct parakeet_state_wrapper * state, int i_segment, int i_token){
+    return parakeet_full_get_token_p_from_state(state->ptr, i_segment, i_token);
+}
+
+void parakeet_print_timings_wrapper(struct parakeet_context_wrapper * ctx_w){
+    return parakeet_print_timings(ctx_w->ptr);
+}
+
+void parakeet_reset_timings_wrapper(struct parakeet_context_wrapper * ctx_w){
+    return parakeet_reset_timings(ctx_w->ptr);
+}
+
+// parakeet callbacks mechanism
+// same Python-facing contract as the whisper one: the callback receives
+// (ctx, n_new, user_data); the results are read back through the ctx-based
+// parakeet_full_* accessors
+
+void _parakeet_new_segment_callback(struct parakeet_context * ctx, struct parakeet_state * state, int n_new, void * user_data){
+    struct parakeet_context_wrapper ctx_w;
+    ctx_w.ptr = ctx;
+    // call the python callback
+    py::gil_scoped_acquire gil;  // Acquire the GIL while in this scope.
+    (*py_parakeet_new_segment_callback)(ctx_w, n_new, user_data);
+};
+
+void assign_parakeet_new_segment_callback(struct parakeet_full_params *params, py::function f){
+    params->new_segment_callback = _parakeet_new_segment_callback;
+    *py_parakeet_new_segment_callback = f;
+};
 
 py::dict get_greedy(whisper_full_params * params){
     py::dict d("best_of"_a=params->greedy.best_of);
@@ -699,6 +910,110 @@ PYBIND11_MODULE(_pywhispercpp, m) {
             py::arg("params"), py::arg("callback"));
 
     m.def("assign_logits_filter_callback", &assign_logits_filter_callback, "Assigns a logits_filter_callback, takes <whisper_full_params> instance and a callable function with the same parameters which are defined in the interface",
+            py::arg("params"), py::arg("callback"));
+
+
+    ////////////////////////////////////////////////////////////////////////////
+    // Parakeet bindings
+
+    m.attr("PARAKEET_SAMPLE_RATE") = PARAKEET_SAMPLE_RATE;
+    m.attr("PARAKEET_HOP_LENGTH") = PARAKEET_HOP_LENGTH;
+
+    py::class_<parakeet_context_wrapper>(m, "parakeet_context");
+    py::class_<parakeet_state_wrapper>(m, "parakeet_state");
+
+    py::class_<parakeet_token_data>(m, "parakeet_token_data")
+            .def(py::init<>())
+            .def_readwrite("id", &parakeet_token_data::id)
+            .def_readwrite("duration_idx", &parakeet_token_data::duration_idx)
+            .def_readwrite("duration_value", &parakeet_token_data::duration_value)
+            .def_readwrite("frame_index", &parakeet_token_data::frame_index)
+            .def_readwrite("p", &parakeet_token_data::p)
+            .def_readwrite("plog", &parakeet_token_data::plog)
+            .def_readwrite("t0", &parakeet_token_data::t0)
+            .def_readwrite("t1", &parakeet_token_data::t1)
+            .def_readwrite("is_word_start", &parakeet_token_data::is_word_start);
+
+    m.def("parakeet_init_from_file", &parakeet_init_from_file_wrapper, "Loads a ggml parakeet model from file.\n"
+                                                                     "Allocate (almost) all memory needed for the model.\n"
+                                                                     "Return NULL on failure",
+            py::arg("path_model"), py::arg("use_gpu") = true, py::arg("gpu_device") = 0,
+            py::call_guard<py::gil_scoped_release>());
+
+    m.def("parakeet_free", &parakeet_free_wrapper, "Frees all memory allocated by the model.");
+
+    m.def("parakeet_init_state", &parakeet_init_state_wrapper, "Allocates a new inference state for the provided parakeet context.");
+    m.def("parakeet_free_state", &parakeet_free_state_wrapper, "Frees the provided parakeet state.");
+
+    py::enum_<parakeet_sampling_strategy>(m, "parakeet_sampling_strategy")
+        .value("PARAKEET_SAMPLING_GREEDY", parakeet_sampling_strategy::PARAKEET_SAMPLING_GREEDY)
+        .export_values();
+
+    py::class_<parakeet_full_params>(m, "parakeet_full_params")
+        .def(py::init<>())
+        .def_readwrite("strategy", &parakeet_full_params::strategy)
+        .def_readwrite("n_threads", &parakeet_full_params::n_threads)
+        .def_readwrite("offset_ms", &parakeet_full_params::offset_ms)
+        .def_readwrite("duration_ms", &parakeet_full_params::duration_ms)
+        .def_readwrite("no_context", &parakeet_full_params::no_context)
+        .def_readwrite("audio_ctx", &parakeet_full_params::audio_ctx)
+        .def_readwrite("new_segment_callback_user_data", &parakeet_full_params::new_segment_callback_user_data);
+
+    m.def("parakeet_full_default_params", &parakeet_full_default_params_wrapper, "Returns the default parameters for parakeet_full()");
+
+    m.def("parakeet_full", &parakeet_full_wrapper, "Run the entire model: PCM -> log mel spectrogram -> encoder -> decoder -> text\n"
+                                                   "If the audio fits within the model audio context window, the more efficient\n"
+                                                   "fixed-size graph is used, otherwise a dynamic one is allocated.");
+
+    m.def("parakeet_full_with_state", &parakeet_full_with_state_wrapper, "Same as parakeet_full(), but runs on the provided state");
+
+    m.def("parakeet_chunk", &parakeet_chunk_wrapper, "Process a single chunk of audio data that fits within the model's audio context window.\n"
+                                                     "This is more efficient than parakeet_full() for short audio clips.\n"
+                                                     "The caller has to make sure the audio fits within the model audio context window.");
+
+    m.def("parakeet_n_len", &parakeet_n_len_wrapper, "parakeet_n_len");
+    m.def("parakeet_n_vocab", &parakeet_n_vocab_wrapper, "parakeet_n_vocab");
+    m.def("parakeet_n_audio_ctx", &parakeet_n_audio_ctx_wrapper, "parakeet_n_audio_ctx");
+
+    m.def("parakeet_token_to_str", &parakeet_token_to_str_wrapper, "parakeet_token_to_str");
+    m.def("parakeet_token_to_bytes", &parakeet_token_to_bytes_wrapper, "parakeet_token_to_bytes");
+
+    m.def("parakeet_full_n_segments", &parakeet_full_n_segments_wrapper, "Number of generated text segments.\n"
+                                                                         "A segment can be a few words, a sentence, or even a paragraph.");
+    m.def("parakeet_full_n_segments_from_state", &parakeet_full_n_segments_from_state_wrapper, "Number of generated text segments on the provided state.");
+
+    m.def("parakeet_full_get_segment_t0", &parakeet_full_get_segment_t0_wrapper, "Get the start time of the specified segment");
+    m.def("parakeet_full_get_segment_t1", &parakeet_full_get_segment_t1_wrapper, "Get the end time of the specified segment");
+    m.def("parakeet_full_get_segment_t0_from_state", &parakeet_full_get_segment_t0_from_state_wrapper, "Get the start time of the specified segment on the provided state");
+    m.def("parakeet_full_get_segment_t1_from_state", &parakeet_full_get_segment_t1_from_state_wrapper, "Get the end time of the specified segment on the provided state");
+
+    m.def("parakeet_full_get_segment_text", &parakeet_full_get_segment_text_wrapper, "Get the text of the specified segment");
+    m.def("parakeet_full_get_segment_text_from_state", &parakeet_full_get_segment_text_from_state_wrapper, "Get the text of the specified segment on the provided state");
+
+    m.def("parakeet_full_n_tokens", &parakeet_full_n_tokens_wrapper, "Get number of tokens in the specified segment.");
+    m.def("parakeet_full_n_tokens_from_state", &parakeet_full_n_tokens_from_state_wrapper, "Get number of tokens in the specified segment on the provided state.");
+
+    m.def("parakeet_full_get_token_text", &parakeet_full_get_token_text_wrapper, "Get the token text of the specified token in the specified segment.");
+    m.def("parakeet_full_get_token_text_from_state", &parakeet_full_get_token_text_from_state_wrapper, "Get the token text of the specified token in the specified segment on the provided state.");
+
+    m.def("parakeet_full_get_token_id", &parakeet_full_get_token_id_wrapper, "Get the token id of the specified token in the specified segment.");
+    m.def("parakeet_full_get_token_id_from_state", &parakeet_full_get_token_id_from_state_wrapper, "Get the token id of the specified token in the specified segment on the provided state.");
+
+    m.def("parakeet_full_get_token_data", &parakeet_full_get_token_data_wrapper, "Get token data for the specified token in the specified segment.\n"
+                                                                                 "This contains probabilities, timestamps, etc.");
+
+    m.def("parakeet_full_get_token_data_from_state", &parakeet_full_get_token_data_from_state_wrapper, "Get token data for the specified token in the specified segment on the provided state.");
+
+    m.def("parakeet_full_get_token_p", &parakeet_full_get_token_p_wrapper, "Get the probability of the specified token in the specified segment.");
+    m.def("parakeet_full_get_token_p_from_state", &parakeet_full_get_token_p_from_state_wrapper, "Get the probability of the specified token in the specified segment on the provided state.");
+
+    m.def("parakeet_print_timings", &parakeet_print_timings_wrapper, "parakeet_print_timings");
+    m.def("parakeet_reset_timings", &parakeet_reset_timings_wrapper, "parakeet_reset_timings");
+
+    m.def("parakeet_print_system_info", &parakeet_print_system_info, "parakeet_print_system_info");
+    m.def("parakeet_version", &parakeet_version, "parakeet_version");
+
+    m.def("assign_parakeet_new_segment_callback", &assign_parakeet_new_segment_callback, "Assigns a new_segment_callback, takes <parakeet_full_params> instance and a callable function with the same parameters which are defined in the interface",
             py::arg("params"), py::arg("callback"));
 
 

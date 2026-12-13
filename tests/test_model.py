@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import TestCase
 
-from pywhispercpp.model import Model, Segment
+from pywhispercpp.model import WhisperModel, Segment
 
 if __name__ == '__main__':
     pass
@@ -17,7 +17,7 @@ WHISPER_CPP_DIR = Path(__file__).parent.parent / 'whisper.cpp'
 
 class TestModel(TestCase):
     audio_file = WHISPER_CPP_DIR/ 'samples/jfk.wav'
-    model = Model("tiny", models_dir=str(WHISPER_CPP_DIR/'models'))
+    model = WhisperModel("tiny", models_dir=str(WHISPER_CPP_DIR/'models'))
 
     def test_transcribe(self):
         segments = self.model.transcribe(str(self.audio_file))

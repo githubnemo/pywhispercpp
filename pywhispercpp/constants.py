@@ -59,7 +59,8 @@ AVAILABLE_MODELS = [
                 "tiny.en-q5_1",
                 "tiny.en-q8_0",
                 ]
-PARAMS_SCHEMA = {  # as exactly presented in whisper.cpp
+
+WHISPER_PARAMS_SCHEMA = {  # as exactly presented in whisper.cpp
     'n_threads': {
             'type': int,
             'description': "Number of threads to allocate for the inference"
@@ -259,6 +260,46 @@ PARAMS_SCHEMA = {  # as exactly presented in whisper.cpp
             'description': 'beam_search',
             'options': None,
             'default': {"beam_size": -1, "patience": -1.0}
+    },
+    'extract_probability': {
+            'type': bool,
+            'description': 'calculate the geometric mean of token probabilities for each segment.',
+            'options': None,
+            'default': True
+    }
+}
+
+PARAKEET_PARAMS_SCHEMA = {  # as exactly presented in parakeet.cpp
+    'n_threads': {
+            'type': int,
+            'description': "Number of threads to allocate for the inference"
+                           "default to min(4, available hardware_concurrency)",
+            'options': None,
+            'default': None
+    },
+    'offset_ms': {
+            'type': int,
+            'description': "start offset in ms",
+            'options': None,
+            'default': 0
+    },
+    'duration_ms': {
+            'type': int,
+            'description': "audio duration to process in ms",
+            'options': None,
+            'default': 0
+    },
+    'no_context': {
+            'type': bool,
+            'description': "reset the internal state before processing (set to False to keep the streaming state between calls)",
+            'options': None,
+            'default': True
+    },
+    'audio_ctx': {
+            'type': int,
+            'description': "overwrite the audio context size (0 = use default)",
+            'options': None,
+            'default': 0
     },
     'extract_probability': {
             'type': bool,

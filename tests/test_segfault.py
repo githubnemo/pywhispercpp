@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import TestCase
 
-from pywhispercpp.model import Model, Segment
+from pywhispercpp.model import WhisperModel, Segment
 
 if __name__ == '__main__':
     pass
@@ -18,7 +18,7 @@ class TestSegfault(TestCase):
 
     def voice_to_text(self, tmp_path):
         # n_threads=1 is 3x faster than n_threads=6 when running in Docker.
-        whisper_model = Model('tiny.en-q5_1', n_threads=1)
+        whisper_model = WhisperModel('tiny.en-q5_1', n_threads=1)
         segments: list[Segment] = whisper_model.transcribe(tmp_path)
         text = next((segment.text for segment in segments if segment.text and '(' not in segment.text and '[' not in segment.text))
         return text
