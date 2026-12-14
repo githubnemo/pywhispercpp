@@ -37,6 +37,7 @@ py::function * py_new_segment_callback = new py::function();
 py::function * py_encoder_begin_callback = new py::function();
 py::function * py_logits_filter_callback = new py::function();
 py::function * py_parakeet_new_segment_callback = new py::function();
+py::function * py_parakeet_new_token_callback = new py::function();
 
 
 // whisper context wrapper, to solve the incomplete type issue
@@ -599,6 +600,25 @@ void assign_parakeet_new_segment_callback(struct parakeet_full_params *params, p
     *py_parakeet_new_segment_callback = f;
 };
 
+void _parakeet_new_token_callback(
+        struct parakeet_context * ctx,
+        struct parakeet_state * state,
+  const parakeet_token_data * token_data,
+                       void * user_data){
+    struct parakeet_context_wrapper ctx_w;
+    ctx_w.ptr = ctx;
+    struct parakeet_state_wrapper state_w;
+    state_w.ptr = state;
+    // call the python callback
+    py::gil_scoped_acquire gil;  // Acquire the GIL while in this scope.
+    (*py_parakeet_new_token_callback)(ctx_w, state_w, *token_data, user_data);
+};
+
+void assign_parakeet_new_token_callback(struct parakeet_full_params *params, py::function f){
+    params->new_token_callback = _parakeet_new_token_callback;
+    *py_parakeet_new_token_callback = f;
+};
+
 py::dict get_greedy(whisper_full_params * params){
     py::dict d("best_of"_a=params->greedy.best_of);
     return d;
@@ -957,7 +977,8 @@ PYBIND11_MODULE(_pywhispercpp, m) {
         .def_readwrite("duration_ms", &parakeet_full_params::duration_ms)
         .def_readwrite("no_context", &parakeet_full_params::no_context)
         .def_readwrite("audio_ctx", &parakeet_full_params::audio_ctx)
-        .def_readwrite("new_segment_callback_user_data", &parakeet_full_params::new_segment_callback_user_data);
+        .def_readwrite("new_segment_callback_user_data", &parakeet_full_params::new_segment_callback_user_data)
+        .def_readwrite("new_token_callback_user_data", &parakeet_full_params::new_token_callback_user_data);
 
     m.def("parakeet_full_default_params", &parakeet_full_default_params_wrapper, "Returns the default parameters for parakeet_full()");
 
@@ -1014,6 +1035,9 @@ PYBIND11_MODULE(_pywhispercpp, m) {
     m.def("parakeet_version", &parakeet_version, "parakeet_version");
 
     m.def("assign_parakeet_new_segment_callback", &assign_parakeet_new_segment_callback, "Assigns a new_segment_callback, takes <parakeet_full_params> instance and a callable function with the same parameters which are defined in the interface",
+            py::arg("params"), py::arg("callback"));
+
+    m.def("assign_parakeet_new_token_callback", &assign_parakeet_new_token_callback, "Assigns a new_token_callback, takes <parakeet_full_params> instance and a callable function called for each newly predicted token, receiving (ctx, state, token_data, user_data)",
             py::arg("params"), py::arg("callback"));
 
 
